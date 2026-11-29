@@ -1,3 +1,4 @@
+
 package com.badshah.ai.core
 
 import android.content.Context
@@ -16,8 +17,8 @@ import kotlin.concurrent.thread
 import org.vosk.android.RecognitionListener as VoskListener
 
 /**
- * Offline "Hey Badshah" detector (Vosk, small Hindi model). One continuous mic stream: no restarts, no beeps.
- * The model (~40 MB) is downloaded once on first use.
+ * Offline "Hey Badshah" detector (Vosk, small Hindi model).
+ * One continuous mic stream: no restarts, no beeps.
  */
 object WakeWord {
     private const val MODEL = "vosk-model-small-hi-0.22"
@@ -33,7 +34,10 @@ object WakeWord {
     private var lastFire = 0L
     private val re = Regex("बाद\\s*(शा|सा)")
 
-    fun setStatus(s: String) { Assistant.main.post { status = s } }
+    // FIX: Renamed setStatus() to updateStatus()
+    fun updateStatus(s: String) {
+        Assistant.main.post { status = s }
+    }
 
     private fun modelDir(ctx: Context) = File(ctx.filesDir, "vosk/$MODEL")
     fun isInstalled(ctx: Context) = File(modelDir(ctx), "am").exists()
@@ -47,6 +51,7 @@ object WakeWord {
         c.connectTimeout = 15000
         c.readTimeout = 30000
         val total = c.contentLength
+
         c.inputStream.use { ins ->
             zip.outputStream().use { out ->
                 val buf = ByteArray(65536)
@@ -60,25 +65,35 @@ object WakeWord {
                     done += n
                     if (total > 0) {
                         val step = (done * 10 / total).toInt()
-                        if (step != lastStep) { lastStep = step; progress("Wake model download: ${step * 10}%") }
+                        if (step != lastStep) {
+                            lastStep = step
+                            progress("Wake model download: ${step * 10}%")
+                        }
                     }
                 }
             }
         }
+
         progress("Wake model unzip ho raha hai…")
         val rootPath = root.canonicalPath
+
         ZipInputStream(zip.inputStream()).use { zin ->
             var e = zin.nextEntry
             while (e != null) {
                 val f = File(root, e.name)
-                if (!f.canonicalPath.startsWith(rootPath)) throw SecurityException("bad zip entry")
-                if (e.isDirectory) f.mkdirs() else {
+                if (!f.canonicalPath.startsWith(rootPath + File.separator)) {
+                    throw SecurityException("bad zip entry")
+                }
+                if (e.isDirectory) {
+                    f.mkdirs()
+                } else {
                     f.parentFile?.mkdirs()
                     f.outputStream().use { zin.copyTo(it) }
                 }
                 e = zin.nextEntry
             }
         }
+
         zip.delete()
         isInstalled(ctx)
     } catch (e: Exception) {
@@ -89,28 +104,46 @@ object WakeWord {
         if (svc != null || starting) return
         starting = true
         wanted = true
+
         thread(name = "wake-start") {
             try {
-                val m = model ?: Model(modelDir(ctx).absolutePath).also { model = it }
-                val rec = recognizer ?: Recognizer(m, 16000.0f).also { recognizer = it }
+                val m = model ?: Model(modelDir(ctx).absolutePath).also {
+                    model = it
+                }
+                val rec = recognizer ?: Recognizer(m, 16000.0f).also {
+                    recognizer = it
+                }
+
                 rec.reset()
                 val s = SpeechService(rec, 16000.0f)
+
                 s.startListening(object : VoskListener {
-                    override fun onPartialResult(hypothesis: String?) { heard(hypothesis, "partial", onHeard) }
-                    override fun onResult(hypothesis: String?) { heard(hypothesis, "text", onHeard) }
+                    override fun onPartialResult(hypothesis: String?) {
+                        heard(hypothesis, "partial", onHeard)
+                    }
+
+                    override fun onResult(hypothesis: String?) {
+                        heard(hypothesis, "text", onHeard)
+                    }
+
                     override fun onFinalResult(hypothesis: String?) {}
-                    override fun onError(exception: Exception?) { setStatus("Wake error: ${exception?.message}") }
+
+                    override fun onError(exception: Exception?) {
+                        updateStatus("Wake error: ${exception?.message}")
+                    }
+
                     override fun onTimeout() {}
                 })
+
                 if (!wanted) {
                     try { s.stop() } catch (e: Exception) {}
                     try { s.shutdown() } catch (e: Exception) {}
                 } else {
                     svc = s
-                    setStatus("Wake word ON: \"Hey Badshah\" sun raha hoon (offline)")
+                    updateStatus("Wake word ON: \"Hey Badshah\" sun raha hoon (offline)")
                 }
             } catch (e: Exception) {
-                setStatus("Wake word start nahi hua: ${e.message}")
+                updateStatus("Wake word start nahi hua: ${e.message}")
             } finally {
                 starting = false
             }
@@ -119,7 +152,13 @@ object WakeWord {
 
     private fun heard(h: String?, key: String, cb: () -> Unit) {
         if (h == null) return
-        val txt = try { JSONObject(h).optString(key) } catch (e: Exception) { "" }
+
+        val txt = try {
+            JSONObject(h).optString(key)
+        } catch (e: Exception) {
+            ""
+        }
+
         if (txt.isNotEmpty() && re.containsMatchIn(txt)) {
             val now = System.currentTimeMillis()
             if (now - lastFire > 3000) {
@@ -134,6 +173,7 @@ object WakeWord {
         wanted = false
         val s = svc
         svc = null
+
         if (s != null) {
             try { s.stop() } catch (e: Exception) {}
             try { s.shutdown() } catch (e: Exception) {}
