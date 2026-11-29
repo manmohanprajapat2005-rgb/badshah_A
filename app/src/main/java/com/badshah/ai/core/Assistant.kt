@@ -215,13 +215,13 @@ object Assistant {
         if (WakeWord.installing) return
         WakeWord.installing = true
         thread(name = "wake-install") {
-            val ok = WakeWord.install(app) { WakeWord.setStatus(it) }
+            val ok = WakeWord.install(app) { WakeWord.updateStatus(it) }
             WakeWord.installing = false
             main.post {
-                if (ok) { WakeWord.setStatus("Wake model ready"); resumeWake(100) }
+                if (ok) { WakeWord.updateStatus("Wake model ready"); resumeWake(100) }
                 else {
                     wakeEnabled = false
-                    WakeWord.setStatus("Model download fail hua. Internet check karke Assistant service dobara ON karo.")
+                    WakeWord.updateStatus("Model download fail hua. Internet check karke Assistant service dobara ON karo.")
                 }
             }
         }
