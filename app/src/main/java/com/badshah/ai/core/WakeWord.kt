@@ -55,11 +55,11 @@ object WakeWord {
      * Updates Compose UI status safely.
      * Different name avoids JVM setter collision.
      */
-    private fun updateStatus(message: String) {
-        Assistant.main.post {
-            status = message
-        }
+    fun updateStatus(message: String) {
+    Assistant.main.post {
+        status = message
     }
+}
 
     private fun modelDir(ctx: Context): File {
         return File(ctx.filesDir, "vosk/$MODEL")
