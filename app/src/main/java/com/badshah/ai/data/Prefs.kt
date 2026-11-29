@@ -73,7 +73,8 @@ class Prefs(ctx: Context) {
     // Automation
     var batteryAlerts by PrefDelegate(sp, "batteryAlerts", true)
     var autoSendWa by PrefDelegate(sp, "autoSendWa", true)
-    var confirmReply by PrefDelegate(sp, "confirmReply", false)
+    var confirmReply by PrefDelegate(sp, "confirmReply", true)   // safe default: bhejne se pehle poochho
+    var musicOnline by PrefDelegate(sp, "musicOnline", true)     // gaana phone mein na mile to YouTube
 
     // Optional online brain (free Gemini API key, user supplied)
     var geminiKey by PrefDelegate(sp, "geminiKey", "")

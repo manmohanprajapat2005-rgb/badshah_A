@@ -74,6 +74,7 @@ object CallDesk {
                 RINGING -> if (now - start < MAX_WATCH_MS) Assistant.main.postDelayed(tick, 1000)
                 else -> {
                     if (now - start >= MIN_RING_MS) onMissed(ctx, number, who)
+                    else if (now - start < 4_000L) Assistant.main.postDelayed(tick, 1000)   // ring abhi shuru hi nahi hui, watch band mat karo
                 }
             }
         }
@@ -86,7 +87,8 @@ object CallDesk {
         if (!p.busyMode) Assistant.store.add("call", who, number)   // busy mode mein screening service pehle hi likh chuki hai
         Notifs.post(ctx, 7002, "Missed call", "$who ka call miss ho gaya.")
         if (p.announceMissed) Assistant.announce("${p.owner}, $who ka call miss ho gaya.")
-        if (p.missedCallSms && number.isNotBlank() &&
+        // busy mode ka SMS pehle hi ja chuka hai: caller ko do SMS na jayein
+        if (p.missedCallSms && !(p.busyMode && p.busySms) && number.isNotBlank() &&
             ctx.checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED) {
             try {
                 @Suppress("DEPRECATION")

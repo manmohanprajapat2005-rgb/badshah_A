@@ -23,7 +23,8 @@ object Commands {
     sealed class Pending {
         object AskReply : Pending()
         object ComposeReply : Pending()
-        data class ConfirmReply(val text: String) : Pending()
+        data class ConfirmReply(val text: String, val who: String = "") : Pending()
+        data class ConfirmWa(val c: Contact, val text: String) : Pending()
         data class Choose(val list: List<Contact>, val action: String, val msg: String) : Pending()
         data class ComposeWa(val c: Contact) : Pending()
     }
@@ -32,6 +33,11 @@ object Commands {
     @Volatile private var pendingAt = 0L
 
     fun setPending(p: Pending?) { pending = p; pendingAt = System.currentTimeMillis() }
+    fun hasPending() = pending != null && System.currentTimeMillis() - pendingAt <= 120_000
+
+    /** Padhe hue WhatsApp message wala jawab: DB / Gemini history mein save nahi hona chahiye. */
+    @Volatile private var privateOut = false
+    fun takePrivate(): Boolean { val v = privateOut; privateOut = false; return v }
 
     /** Set when a reply asks Assistant to open the mic 2 s after speaking (read-message flow). */
     @Volatile private var replyWindow = false
@@ -62,7 +68,9 @@ object Commands {
         "समय" to "time", "टाइम" to "time", "तारीख" to "date", "मेरा" to "mera", "मेरी" to "meri", "मुझे" to "mujhe",
         "एक" to "ek", "आखिरी" to "last", "नया" to "naya", "बताओ" to "batao", "दिखाओ" to "dikhao",
         "बनाओ" to "banao", "लगाओ" to "lagao", "लिखो" to "likho", "बोलो" to "bolo",
-        "डेवलपर" to "developer", "किसने" to "kisne", "बनाया" to "banaya", "कौन" to "kaun", "सिम" to "sim"
+        "डेवलपर" to "developer", "किसने" to "kisne", "बनाया" to "banaya", "कौन" to "kaun", "सिम" to "sim",
+        "बजा" to "baja", "चला" to "chala", "बदलो" to "badlo", "बदल" to "badal", "दूसरा" to "dusra", "दूसरे" to "dusre",
+        "अगले" to "agle", "पिछले" to "pichle", "पूछो" to "puchho", "जेमिनी" to "gemini", "जैमिनी" to "gemini", "वापस" to "wapas"
     )
     private val dev: Map<String, String> =
         devPairs.associate { Normalizer.normalize(it.first, Normalizer.Form.NFC) to it.second }
@@ -226,13 +234,25 @@ object Commands {
 
         if (pending != null && System.currentTimeMillis() - pendingAt > 120_000) pending = null
 
-        // Music stop/pause commands must not be mistaken for "stop speaking".
-        val musicContextEarly = has("music", "song", "songs", "gaana", "gana", "gaane", "audio")
         // stop talking (not while a reply/message is being dictated: there "stop" means cancel)
         val composing = pending is Pending.ComposeReply || pending is Pending.ComposeWa
-        val stoppingActiveMusic = Actions.musicActive(ctx) && has("stop", "band", "off", "bas")
-        if (!composing && !musicContextEarly && !stoppingActiveMusic && ((has("stop", "ruko", "roko", "chup", "bas") && tokens.size <= 3) ||
-                sub("stop speaking", "bolna band", "chup ho", "stop reading", "stop talking"))) {
+        val musicCtx = sub("song", "music", "gaana", "gana", "gaane", "video") && !has("call")
+        val playWord = has("play", "baja", "bajao", "chalao", "chala", "lagao", "laga")
+
+        // "gaana band karo" / "music stop" / "music off": sirf awaaz nahi, music bhi band
+        if (!composing && musicCtx && !playWord && has("band", "bandh", "off", "stop", "roko", "ruko", "bas")) {
+            pending = null
+            return if (Actions.stopMusic(ctx)) "Music band kar diya." else "Abhi koi music nahi chal raha."
+        }
+
+        val stopTalk = sub("stop speaking", "bolna band", "chup ho", "stop reading", "stop talking")
+        val shortStop = has("stop", "ruko", "roko", "chup", "bas") && tokens.size <= 3
+        if (!composing && (shortStop || stopTalk)) {
+            pending = null                      // "stop" = koi bhi adhura reply / confirm cancel
+            if (shortStop && !stopTalk && !a.voice.isSpeaking && Actions.musicActive(ctx)) {
+                Actions.stopMusic(ctx)
+                return "Music band kar diya."
+            }
             a.voice.stop()
             return ""
         }
@@ -240,28 +260,30 @@ object Commands {
         // follow-ups (reply flow, contact choice)
         val p = pending
         if (p != null) {
-            val yes = isYes(w)
+            val yes = isYes(w) && tokens.size <= 5      // lambi baat (aas-paas ki awaaz) "haan" nahi maani jaati
             val no = isNo(w)
             when (p) {
                 is Pending.AskReply -> {
                     pending = null
-                    if (yes) { setPending(Pending.ComposeReply); return "Boliye, kya reply bhejna hai?" }
                     if (no) return "Theek hai."
+                    if (yes) { setPending(Pending.ComposeReply); replyWindow = true; return "Boliye, kya reply bhejna hai?" }
                 }
                 is Pending.ComposeReply -> {
                     pending = null
                     if ((no || has("stop")) && tokens.size <= 2) return "Reply cancel kar diya."
                     val txt = rawIn.trim()
+                    val who = BadshahNotificationListener.lastSender
                     if (a.prefs.confirmReply) {
-                        setPending(Pending.ConfirmReply(txt))
-                        return "Main ye bhejunga: \"$txt\". Bhej doon?"
+                        setPending(Pending.ConfirmReply(txt, who))
+                        replyWindow = true            // 2 s baad mic khulta hai: "haan" ya "nahi"
+                        return "Main $who ko bhejunga: \"$txt\". Bhej doon?"
                     }
-                    return sendReply(ctx, txt)
+                    return sendReply(ctx, txt, who)
                 }
                 is Pending.ConfirmReply -> {
                     pending = null
-                    if (yes) return sendReply(ctx, p.text)
-                    if (no) return "Theek hai, cancel kar diya."
+                    if (no) return "Theek hai, cancel kar diya."      // "nahi, mat bhejo" me "bhejo" bhi hai: pehle NO check
+                    if (yes) return sendReply(ctx, p.text, p.who.ifBlank { null })
                 }
                 is Pending.Choose -> {
                     pending = null
@@ -274,7 +296,18 @@ object Commands {
                 is Pending.ComposeWa -> {
                     pending = null
                     if ((no || has("stop")) && tokens.size <= 2) return "Theek hai, cancel."
-                    return openWa(ctx, p.c, rawIn.trim())
+                    val txt = rawIn.trim()
+                    if (a.prefs.confirmReply) {
+                        setPending(Pending.ConfirmWa(p.c, txt))
+                        replyWindow = true
+                        return "${p.c.name} ko bhejunga: \"$txt\". Bhej doon?"
+                    }
+                    return openWa(ctx, p.c, txt)
+                }
+                is Pending.ConfirmWa -> {
+                    pending = null
+                    if (no) return "Theek hai, cancel kar diya."
+                    if (yes) return openWa(ctx, p.c, p.text)
                 }
             }
         }
@@ -285,6 +318,12 @@ object Commands {
             lowRaw.contains("who built") || lowRaw.contains("who developed") ||
             (t.contains("kisne") && (t.contains("banaya") || t.contains("bnaya") || t.contains("banai") || t.contains("develop") || t.contains("create")))) {
             return DEV_REPLY
+        }
+
+        // "Gemini, <sawal>" / "puchho <sawal>": offline commands ko bypass karke seedha Gemini se poocho
+        if (tokens.size > 1 && tokens[0] in setOf("gemini", "puchho", "poochho", "ask")) {
+            if (a.prefs.geminiKey.isBlank()) return "Gemini key abhi nahi hai. Settings mein key daaliye."
+            return askGemini(raw.split(Regex("\\s+")).filter { it.isNotEmpty() }.drop(1).joinToString(" "))
         }
 
         // "<name> ko whatsapp call karo" / "video call" -> WhatsApp call (SIM call nahi, message nahi)
@@ -381,10 +420,12 @@ object Commands {
             val msg = m0.ifBlank {
                 stripWords(raw, setOf("reply", "jawab", "jawaab", "karo", "kar", "do", "please", "badshah", "hey", "it", "de", "dena", "to"))
             }
-            if (BadshahNotificationListener.lastReply == null) return "Abhi koi reply-able WhatsApp notification nahi hai."
-            if (msg.isBlank()) { setPending(Pending.ComposeReply); return "Boliye, kya reply bhejna hai?" }
-            setPending(Pending.ConfirmReply(msg))
-            return "Main ${BadshahNotificationListener.lastSender} ko bhejunga: \"$msg\". Bhej doon?"
+            if (!BadshahNotificationListener.replyAvailable()) return "Abhi koi taaza reply-able WhatsApp message nahi hai."
+            val who = BadshahNotificationListener.lastSender
+            if (msg.isBlank()) { setPending(Pending.ComposeReply); replyWindow = true; return "Boliye, $who ko kya reply bhejna hai?" }
+            setPending(Pending.ConfirmReply(msg, who))
+            replyWindow = true
+            return "Main $who ko bhejunga: \"$msg\". Bhej doon?"
         }
 
         // WhatsApp message with no recipient understood
@@ -412,51 +453,34 @@ object Commands {
         }
 
         // YouTube / music
-        val musicWords = setOf("music", "song", "songs", "gaana", "gana", "gaane", "video", "videos", "audio")
-        val playLike = has("play", "baja", "bajao", "chalao", "chala", "lagao", "laga")
-        val musicContext = has(*musicWords.toTypedArray())
-        if (musicContext && has("pause")) {
-            Actions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PAUSE)
-            return "Music pause kar diya."
-        }
-        if ((musicContext || ((has("band", "off", "stop", "bas") && tokens.size <= 3) && Actions.musicActive(ctx))) &&
-                (has("stop", "band", "off", "rok", "roko", "ruko", "bas") ||
-                    sub("band kar", "band karo", "bajna band", "music bandh"))) {
-            Actions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_STOP)
-            return "Music band kar diya."
-        }
-        if (has("pause") || (has("roko", "ruko") && sub("song", "music", "gaana", "video"))) {
+        val musicWords = setOf("music", "song", "songs", "gaana", "gana", "gaane", "video", "videos")
+        val playLike = playWord
+        val skipLike = has("next", "agla", "agle", "skip") ||
+            (musicCtx && has("badlo", "badal", "change", "dusra", "doosra", "dusre", "doosre", "another"))
+        val prevLike = has("previous", "pichla", "pichle", "prev") || (musicCtx && has("pehle", "wapas"))
+        if (has("pause") || (has("roko", "ruko") && musicCtx)) {
             return if (Actions.musicActive(ctx)) { Actions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PAUSE); "Music pause kar diya." }
             else "Abhi koi music nahi chal raha."
         }
-        if ((musicContext && has("next", "agla", "agle", "skip", "badlo", "change")) ||
-            sub("next song", "agla gaana", "agla gana", "gaana badlo", "song change")) {
-            Actions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_NEXT); return "Next song."
-        }
-        if ((musicContext && has("previous", "pichla", "prev", "pehle", "wapas")) ||
-            sub("previous song", "pichla gaana", "pichla gana")) {
-            Actions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PREVIOUS); return "Previous song."
-        }
-        if (musicContext && has("resume", "continue", "play", "chalao", "bajao")) {
-            Actions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PLAY); return "Music resume kar diya."
-        }
+        if (skipLike) return musicStep(ctx, +1)
+        if (prevLike) return musicStep(ctx, -1)
+        if (has("resume", "continue")) { Actions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PLAY); return "Music resume kar diya." }
         val searchOnly = has("search", "dhundo", "dhoondo", "find") && !playLike
-        if (has("youtube") || playLike || (has("player") && musicContext) || (searchOnly && has(*musicWords.toTypedArray()))) {
+        if (has("youtube") || playLike || (searchOnly && has(*musicWords.toTypedArray()))) {
             val noise = setOf("youtube", "search", "play", "baja", "bajao", "chalao", "chala", "lagao", "laga", "dhundo", "dhoondo", "find", "on", "for",
-                "dekho", "open", "khol", "kholo", "launch", "app", "phone", "mein", "me", "pe", "par", "downloaded", "download", "local", "offline", "memory", "from", "by", "default", "player", "phone") + musicWords
+                "dekho", "open", "khol", "launch", "app", "phone", "mein", "me", "pe", "par", "downloaded", "download", "local", "offline", "memory", "from", "by",
+                "default", "player", "random", "shuffle") + musicWords
             // song names keep small words like "hi", "ho", "de" (e.g. "tum hi ho"), so only command words are removed
             val fillers = noise + setOf("please", "pls", "hey", "badshah", "kar", "karo", "kro", "dena", "zara", "jara", "mujhe", "se", "ko")
             val qTokens = tokens.filter { it.isNotBlank() && it !in fillers }.toMutableList()
             if (qTokens.size > 1 && qTokens.last() in setOf("do", "de")) qTokens.removeAt(qTokens.lastIndex)
-            val q = qTokens.joinToString(" ")
-            val localHint = sub("music app", "phone mein", "phone me", "downloaded", "download", "offline", "local", "memory")
+            val anySong = (has("koi") && has("bhi")) || has("random", "shuffle")   // "koi bhi gaana bajao"
+            val q = if (anySong) "" else qTokens.joinToString(" ")
+            val localHint = sub("music app", "phone mein", "phone me", "downloaded", "download", "offline", "local", "memory", "default", "player")
 
             if (q.isBlank()) {
-                if (has("youtube")) { Actions.openApp(ctx, "youtube"); return "Opening YouTube, $owner." }
-                if (playLike) {
-                    // "gaana bajao" bina naam ke: phone ka default music player khol ke bajao
-                    return if (Actions.playDefaultMusic(ctx)) "Music player khol ke gaana chala raha hoon." else "Music player nahi mila."
-                }
+                if (has("youtube") || has("video", "videos")) { Actions.openApp(ctx, "youtube"); return "Opening YouTube, $owner." }
+                if (playLike) return playAnyLocal(ctx)       // "gaana bajao" bina naam ke: phone ka default music player
             } else if (searchOnly) {
                 return if (Actions.youtubeSearch(ctx, q)) "YouTube par \"$q\" ke results khol diye." else "YouTube nahi khul paaya."
             } else {
@@ -466,12 +490,20 @@ object Commands {
                 }
                 // 1) phone ka default music player (unless YouTube was asked for by name)
                 if (!has("youtube")) {
-                    val song = Actions.findLocalSong(ctx, q)
-                    if (song != null && Actions.playLocal(ctx, song)) return "Phone se \"${song.title}\" bajata hoon."
-                    // permission na ho ya khud match na mila: default music player se uski apni library mein dhundwao
-                    if (Actions.playFromSearch(ctx, q)) return "Music player mein \"$q\" bajata hoon."
-                    if (localHint) return if (!Actions.audioPermOk(ctx)) "Gaane dhundne ke liye Setup mein 'Music files' allow kijiye."
-                    else "Phone mein \"$q\" naam ka gaana nahi mila."
+                    if (Actions.audioPermOk(ctx)) {
+                        val song = Actions.findLocalSong(ctx, q)
+                        if (song != null) {
+                            val played = Actions.playWithQueue(ctx, song)
+                            if (played != null) return "Phone se \"${played.title}\" bajata hoon. Badalne ke liye 'agla gaana', rokne ke liye 'gaana band karo' bolein."
+                        }
+                    } else if (Actions.playFromSearch(ctx, q)) {
+                        // permission nahi: default player apni library mein khud dhundhe
+                        return "Music player mein \"$q\" bajata hoon."
+                    }
+                    if (localHint || !a.prefs.musicOnline) {
+                        return if (!Actions.audioPermOk(ctx)) "Gaane dhundne ke liye Setup mein 'Music files' allow kijiye."
+                        else "Phone mein \"$q\" naam ka gaana nahi mila."
+                    }
                 }
                 // 2) YouTube: straight to the first video, no results page
                 val id = Actions.youtubeFirstVideoId(q)
@@ -528,24 +560,7 @@ object Commands {
         }
 
         // open questions -> optional Gemini
-        val gKey = a.prefs.geminiKey
-        if (gKey.isNotBlank()) {
-            return try {
-                val mem = a.store.list("memory", 20).joinToString("; ") { it.body }
-                // purani baatein DB se (current sawal alag se jata hai, isliye wo hata do)
-                val past = a.store.list("chat", 8).reversed().map { (it.title == "user") to it.body }
-                val hist = if (past.isNotEmpty() && past.last().first && past.last().second == raw.trim()) past.dropLast(1) else past
-                Gemini.ask(
-                    gKey, hist, raw.trim(),
-                    "You are BADSHAH AI, a concise voice assistant. You are male: use masculine Hindi grammar (\"main kar sakta hoon\"). " +
-                        "You were developed by Manmohan sir and your brain is the Gemini API. " +
-                        "Reply in the user's language (Hindi/English/Hinglish), max 3 short sentences, plain text without markdown. " +
-                        "User facts they approved: $mem"
-                )
-            } catch (e: Exception) {
-                "Online jawab nahi mil paaya (${e.javaClass.simpleName}). Internet ya key check kijiye."
-            }
-        }
+        if (a.prefs.geminiKey.isNotBlank()) return askGemini(raw.trim())
         return "Ye command mujhe samajh nahi aaya. 'help' bolkar dekhiye main kya kar sakta hoon, ya Settings mein free Gemini key daalein."
     }
 
@@ -560,6 +575,7 @@ object Commands {
             else -> {
                 val top = m.take(4)
                 setPending(Pending.Choose(top, action, msg))
+                replyWindow = true
                 "Kaun sa $name? " + top.mapIndexed { i, c -> "${i + 1}. ${c.name}" }.joinToString(", ") + ". Number ya naam bolein."
             }
         }
@@ -584,7 +600,7 @@ object Commands {
                 }
             }
         }
-        else -> if (msg.isBlank()) { setPending(Pending.ComposeWa(c)); "${c.name} ko kya message bhejna hai?" } else openWa(ctx, c, msg)
+        else -> if (msg.isBlank()) { setPending(Pending.ComposeWa(c)); replyWindow = true; "${c.name} ko kya message bhejna hai?" } else openWa(ctx, c, msg)
     }
 
     /** Opens the chat with the text filled in; the accessibility service then taps Send (AutoSend). */
@@ -592,13 +608,17 @@ object Commands {
         val pkg = Actions.whatsappPkg(ctx) ?: return "WhatsApp installed nahi hai."
         val num = Actions.waNumber(c.number, Assistant.prefs.countryCode)
         val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$num?text=${Uri.encode(msg)}")).setPackage(pkg)
-        val armed = AutoSend.arm(c.name)
-        if (!Actions.start(ctx, i)) return "WhatsApp chat nahi khul paayi."
+        val armed = AutoSend.arm(c.name, msg)
+        if (!Actions.start(ctx, i)) { AutoSend.disarm(); return "WhatsApp chat nahi khul paayi." }
         return if (armed) "${c.name} ko message bhej raha hoon."
         else "${c.name} ki chat khol di, message likha hua hai. Turant bhejne ke liye Setup mein Accessibility allow kijiye; abhi Send dabaiye."
     }
 
-    private fun sendReply(ctx: Context, text: String): String {
+    private fun sendReply(ctx: Context, text: String, expectWho: String? = null): String {
+        if (!BadshahNotificationListener.replyAvailable()) return "Reply option available nahi hai (message purana ho gaya)."
+        val nowWho = BadshahNotificationListener.lastSender
+        if (expectWho != null && expectWho != nowWho)
+            return "Beech mein $nowWho ka naya message aa gaya, isliye $expectWho ko reply nahi bheja. Dobara reply bolein."
         val act = BadshahNotificationListener.lastReply ?: return "Reply option available nahi hai."
         val ris = act.remoteInputs ?: return "Reply option available nahi hai."
         return try {
@@ -607,6 +627,7 @@ object Commands {
             ris.forEach { b.putCharSequence(it.resultKey, text) }
             RemoteInput.addResultsToIntent(ris, intent, b)
             act.actionIntent.send(ctx, 0, intent)
+            BadshahNotificationListener.noteSent(text)
             val who = BadshahNotificationListener.lastSender
             BadshahNotificationListener.lastReply = null
             "$who ko reply bhej diya."
@@ -619,6 +640,7 @@ object Commands {
 
     private fun readMessages(ctx: Context, t: String, owner: String): String {
         if (!Actions.listenerEnabled(ctx)) return "Notification access abhi band hai. Setup mein 'Notification access' allow kijiye."
+        privateOut = true      // is jawab mein dusre ka message hai: chat history / Gemini ko nahi jana chahiye
         val w = t.split(" ").toSet()
         if (w.any { it in setOf("unread", "all", "sab", "notifications", "notification") }) {
             val watched = Assistant.prefs.readApps.split(",").map { it.trim() }
@@ -641,5 +663,46 @@ object Commands {
         val isLatest = all.firstOrNull()?.id == item.id && BadshahNotificationListener.lastReply != null
         if (isLatest) replyWindow = true      // after speaking: 2 s gap, then the mic opens for your reply
         return "$sender ka message: ${item.body}"
+    }
+
+    // ---------- music helpers ----------
+    /** dir = +1 agla gaana, -1 pichla. Hamari queue chalu ho to wahi, nahi to player ki media key. */
+    private fun musicStep(ctx: Context, dir: Int): String {
+        if (Actions.queueLive()) {
+            val s = Actions.queueStep(ctx, dir)
+            if (s != null) return "${if (dir > 0) "Agla" else "Pichla"} gaana: ${s.title}."
+        }
+        Actions.mediaKey(ctx, if (dir > 0) KeyEvent.KEYCODE_MEDIA_NEXT else KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+        return if (dir > 0) "Next song." else "Previous song."
+    }
+
+    /** "Gaana bajao" (bina naam): phone ke gaane default music player mein shuffle. */
+    private fun playAnyLocal(ctx: Context): String {
+        if (Actions.audioPermOk(ctx)) {
+            val s = Actions.playShuffle(ctx)
+            if (s != null) return "Phone ka gaana \"${s.title}\" bajata hoon. Badalne ke liye 'agla gaana', rokne ke liye 'gaana band karo' bolein."
+        }
+        return if (Actions.playDefaultMusic(ctx)) "Music player khol ke gaana chala raha hoon." else "Music player nahi mila."
+    }
+
+    // ---------- Gemini ----------
+    private fun askGemini(question: String): String {
+        val a = Assistant
+        return try {
+            val mem = a.store.list("memory", 20).joinToString("; ") { it.body }
+            // purani baatein DB se; abhi ka sawal (DB mein sabse upar) alag se jata hai. Padhe hue WhatsApp message kabhi nahi.
+            val past = a.store.list("chat", 8).reversed().map { (it.title == "user") to it.body }
+            val hist = (if (past.isNotEmpty() && past.last().first) past.dropLast(1) else past)
+                .filterNot { !it.first && (it.second.contains(" ka message: ") || it.second.contains(" notification: ")) }
+            Gemini.ask(
+                a.prefs.geminiKey, hist, question,
+                "You are BADSHAH AI, a concise voice assistant. You are male: use masculine Hindi grammar (\"main kar sakta hoon\"). " +
+                    "You were developed by Manmohan sir and your brain is the Gemini API. " +
+                    "Reply in the user's language (Hindi/English/Hinglish), max 3 short sentences, plain text without markdown. " +
+                    "User facts they approved: $mem"
+            )
+        } catch (e: Exception) {
+            "Online jawab nahi mil paaya (${e.javaClass.simpleName}). Settings mein 'Key test karo' dabakar dekhiye."
+        }
     }
 }

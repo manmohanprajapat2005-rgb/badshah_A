@@ -32,12 +32,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.badshah.ai.core.Actions
 import com.badshah.ai.core.Assistant
+import com.badshah.ai.core.Gemini
+import kotlin.concurrent.thread
 import com.badshah.ai.service.AssistantService
 
 @Composable
@@ -58,11 +58,10 @@ fun BoolPref(label: String, sub: String? = null, get: () -> Boolean, set: (Boole
 }
 
 @Composable
-fun TextPref(label: String, get: () -> String, set: (String) -> Unit, secret: Boolean = false) {
+fun TextPref(label: String, get: () -> String, set: (String) -> Unit) {
     var v by remember { mutableStateOf(get()) }
     OutlinedTextField(
         value = v, onValueChange = { v = it; set(it) }, label = { Text(label) },
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), colors = glassFieldColors()
     )
 }
@@ -130,7 +129,7 @@ fun SettingsScreen() {
 
         Section("WhatsApp / notifications auto-read") {
             BoolPref("Auto read ON", "Message padhne ke 2 second baad mic khulta hai; reply boliye ya chup rahiye", { p.autoRead }, { p.autoRead = it })
-            BoolPref("Reply bhejne se pehle poochho", "OFF = jo bologe turant bhej dega", { p.confirmReply }, { p.confirmReply = it })
+            BoolPref("Reply / message bhejne se pehle poochho (safe)", "ON (recommended): bhejne se pehle bolke poochega, 'haan' bologe tabhi jayega. OFF = jo bhi sunega turant bhej dega (TV ya aas-paas ki awaaz bhi chali ja sakti hai)", { p.confirmReply }, { p.confirmReply = it })
             BoolPref("WhatsApp message turant bhejo", "Accessibility ON honi chahiye; Send button khud dabata hai", { p.autoSendWa }, { p.autoSendWa = it })
             BoolPref("Battery alerts (low / full)", "20%, 10%, 5% par aur full hone par khud bolega (service ON ho tab)", { p.batteryAlerts }, { p.batteryAlerts = it })
             BoolPref("Group messages bhi padho", null, { p.readGroups }, { p.readGroups = it })
@@ -186,8 +185,24 @@ fun SettingsScreen() {
         }
 
         Section("Online brain (optional, free Gemini key)") {
-            Text("Google AI Studio ki Gemini API key paste karein. Badshah pehle isi key se available generateContent models check karega aur phir compatible model select karega. Key khali ho to assistant ke offline commands chalte rahenge. Aapke bole hue AI sawal Google ko bheje jaate hain; WhatsApp messages nahi.", fontSize = 12.sp, color = BColors.Soft)
-            TextPref("Gemini API key", { p.geminiKey }, { p.geminiKey = com.badshah.ai.core.Gemini.cleanKey(it) }, secret = true)
+            Text("Bas apni Gemini API key paste karo, model ka naam kuch nahi dalna; Badshah khud sahi model chun leta hai. Khali chhodo to sab offline rahega. Key daalne par sirf aapke bole hue sawal Google ko jate hain, WhatsApp messages kabhi nahi.", fontSize = 12.sp, color = BColors.Soft)
+            TextPref("Gemini API key", { p.geminiKey }, { p.geminiKey = Gemini.cleanKey(it) })
+            var keyResult by remember { mutableStateOf("") }
+            ActionButton("🔑 Key test karo") {
+                keyResult = "Test ho raha hai…"
+                val k = p.geminiKey
+                thread(name = "gemini-test") {
+                    val r = Gemini.test(k)
+                    Assistant.main.post { keyResult = r }
+                }
+            }
+            if (keyResult.isNotBlank()) Text(keyResult, fontSize = 12.sp, color = BColors.Saffron)
+            Text("Tip: offline commands se alag, seedha Gemini se poochne ke liye bolo: \"Gemini, <sawal>\".", fontSize = 11.sp, color = BColors.Soft)
+        }
+
+        Section("Music") {
+            Text("Bolo: \"gaana bajao\" (phone ke gaane, default music player mein), \"<gaane ka naam> bajao\", \"agla gaana\" / \"gaana badlo\", \"pichla gaana\", \"gaana band karo\".", fontSize = 12.sp, color = BColors.Soft)
+            BoolPref("Gaana phone mein na mile to YouTube par bajao", "OFF = hamesha sirf phone ke offline gaane", { p.musicOnline }, { p.musicOnline = it })
         }
 
         Section("OPPO / ColorOS background fix") {

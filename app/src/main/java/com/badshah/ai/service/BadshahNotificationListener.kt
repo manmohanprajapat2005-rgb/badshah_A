@@ -13,6 +13,16 @@ class BadshahNotificationListener : NotificationListenerService() {
         @Volatile var instance: BadshahNotificationListener? = null
         @Volatile var lastReply: Notification.Action? = null
         @Volatile var lastSender: String = ""
+        @Volatile var lastReplyAt = 0L
+        @Volatile private var sentText = ""
+        @Volatile private var sentAt = 0L
+        private val ownNames = setOf("you", "me", "आप", "मैं")
+
+        /** Reply sirf taaze (10 min tak ke) message par: purane notification par galat bande ko reply na jaye. */
+        fun replyAvailable() = lastReply != null && System.currentTimeMillis() - lastReplyAt < 10 * 60_000L
+
+        /** Jo reply abhi Badshah ne bheja: WhatsApp notification refresh karke use "naya message" dikhata hai, use dobara na padho. */
+        fun noteSent(text: String) { sentText = text.trim(); sentAt = System.currentTimeMillis() }
 
         /** Pehle padhe ja chuke messages ki chaabi: wahi message dobara na bole (WhatsApp notification baar-baar repost karta hai). */
         private val seen = object : LinkedHashMap<String, Long>(64, 0.75f, false) {
@@ -77,9 +87,18 @@ class BadshahNotificationListener : NotificationListenerService() {
             return
         }
 
+        // ongoing / progress / background notifications (backup, WhatsApp Web, media...) message nahi hote: na padho na reply-target banao
+        val ongoing = (n.flags and Notification.FLAG_ONGOING_EVENT) != 0 || (n.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0
+        if (ongoing || n.category in setOf(Notification.CATEGORY_PROGRESS, Notification.CATEGORY_SERVICE,
+                Notification.CATEGORY_STATUS, Notification.CATEGORY_TRANSPORT, Notification.CATEGORY_SYSTEM)) return
+
         val m = latestMessage(ex)
         val text = (m?.text ?: rawText)
         if (text.isEmpty() || isNoise(title, text)) return
+
+        // aapka apna bheja hua message (WhatsApp notification refresh karta hai) dobara na padho, warna mic phir khul jata tha
+        if (m?.sender?.lowercase() in ownNames) return
+        if (sentText.isNotEmpty() && System.currentTimeMillis() - sentAt < 30_000 && text.trim().equals(sentText, true)) return
 
         // dedupe: same message dobara nahi
         val key = if (m != null && m.time > 0) "$pkg|$title|${m.time}|${m.text}" else "$pkg|$title|$text"
@@ -97,7 +116,8 @@ class BadshahNotificationListener : NotificationListenerService() {
         Assistant.store.add("notif", "$app • $who", if (prefs.privacyMode) "(privacy mode: hidden)" else text)
 
         val action = n.actions?.firstOrNull { it.remoteInputs?.isNotEmpty() == true }
-        if (action != null) { lastReply = action; lastSender = title }
+        // group notification ka reply-target kabhi nahi banta (pehle group aane par reply galat jagah chala jata tha)
+        if (action != null && !isGroup) { lastReply = action; lastSender = title; lastReplyAt = System.currentTimeMillis() }
 
         if (!prefs.autoRead) return
         if (isGroup && !prefs.readGroups) return

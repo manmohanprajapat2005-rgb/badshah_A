@@ -268,8 +268,18 @@ object Actions {
 
     fun mediaKey(ctx: Context, code: Int) {
         val am = ctx.getSystemService(AudioManager::class.java)
-        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        val t = android.os.SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0))
+        am.dispatchMediaKeyEvent(KeyEvent(t, t + 40, KeyEvent.ACTION_UP, code, 0))
+    }
+
+    /** Music band: pehle pause (har player maanta hai), phir stop. Returns true agar kuch chal raha tha. */
+    fun stopMusic(ctx: Context): Boolean {
+        val was = musicActive(ctx)
+        queueOn = false
+        mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PAUSE)
+        Assistant.main.postDelayed({ mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_STOP) }, 300)
+        return was
     }
 
     fun musicActive(ctx: Context): Boolean = ctx.getSystemService(AudioManager::class.java).isMusicActive
@@ -280,6 +290,7 @@ object Actions {
     }
 
     fun youtubeSearch(ctx: Context, q: String): Boolean {
+        queueOn = false
         val yt = Intent(Intent.ACTION_SEARCH).setPackage("com.google.android.youtube").putExtra(SearchManager.QUERY, q)
         if (start(ctx, yt)) return true
         return start(ctx, Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))))
@@ -307,46 +318,95 @@ object Actions {
 
     /** Opens the video in the YouTube app; it starts playing straight away (no results page). */
     fun youtubePlay(ctx: Context, videoId: String): Boolean {
+        queueOn = false
         val u = Uri.parse("https://www.youtube.com/watch?v=$videoId")
         if (start(ctx, Intent(Intent.ACTION_VIEW, u).setPackage("com.google.android.youtube"))) return true
         return start(ctx, Intent(Intent.ACTION_VIEW, u))
     }
 
     // ---------- songs stored on the phone (Music app / downloads) ----------
-    data class Song(val id: Long, val title: String, val artist: String)
+    data class Song(val id: Long, val title: String, val artist: String, val file: String = "")
 
     fun audioPermOk(ctx: Context): Boolean = ctx.checkSelfPermission(
         if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
     ) == PackageManager.PERMISSION_GRANTED
 
-    /** Best title/artist/file-name match for [q] among audio files on the phone, or null. */
-    fun findLocalSong(ctx: Context, q: String): Song? {
-        if (!audioPermOk(ctx)) return null
-        val words = q.lowercase().split(" ").filter { it.length >= 2 || it.all { ch -> ch.isDigit() } }.filter { it.isNotBlank() }
-        if (words.isEmpty()) return null
-        var best: Song? = null
-        var bestScore = 0.0
+    /** Phone ke saare gaane (30 sec se lambe). [musicOnly] = ringtone / voice note hata ke sirf music. */
+    fun allLocalSongs(ctx: Context, musicOnly: Boolean = false): List<Song> {
+        if (!audioPermOk(ctx)) return emptyList()
+        val out = ArrayList<Song>()
+        val sel = "${MediaStore.Audio.Media.DURATION} > 30000" + if (musicOnly) " AND ${MediaStore.Audio.Media.IS_MUSIC} != 0" else ""
         try {
             ctx.contentResolver.query(
                 MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                 arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.DISPLAY_NAME),
-                "${MediaStore.Audio.Media.DURATION} > 30000", null, null
+                sel, null, null
             )?.use { c ->
                 while (c.moveToNext()) {
                     val title = c.getString(1) ?: ""
                     val artist = c.getString(2) ?: ""
                     val file = c.getString(3) ?: ""
-                    val hay = "$title $artist $file".lowercase()
-                    val sk = hay.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }.map { skeleton(it) }.toSet()
-                    val hits = words.count { w -> hay.contains(w) || (skeleton(w).length >= 2 && skeleton(w) in sk) }
-                    val score = hits.toDouble() / words.size - title.length / 100000.0   // tiny bias to shorter titles
-                    if (score > bestScore) { bestScore = score; best = Song(c.getLong(0), title.ifBlank { file }, artist) }
+                    out.add(Song(c.getLong(0), title.ifBlank { file }, artist, file))
                 }
             }
         } catch (e: Exception) {
-            return null
+            return emptyList()
+        }
+        return out
+    }
+
+    /** Best title/artist/file-name match for [q] among audio files on the phone, or null. */
+    fun findLocalSong(ctx: Context, q: String): Song? {
+        val words = q.lowercase().split(" ").filter { it.length >= 2 || it.all { ch -> ch.isDigit() } }.filter { it.isNotBlank() }
+        if (words.isEmpty()) return null
+        var best: Song? = null
+        var bestScore = 0.0
+        for (s in allLocalSongs(ctx)) {
+            val hay = "${s.title} ${s.artist} ${s.file}".lowercase()
+            val sk = hay.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }.map { skeleton(it) }.toSet()
+            val hits = words.count { w -> hay.contains(w) || (skeleton(w).length >= 2 && skeleton(w) in sk) }
+            val score = hits.toDouble() / words.size - s.title.length / 100000.0   // tiny bias to shorter titles
+            if (score > bestScore) { bestScore = score; best = s }
         }
         return if (bestScore >= 0.6) best else null
+    }
+
+    // ---------- apni queue: default player se gaana + "agla / pichla / badlo" bharosemand tareeke se ----------
+    // Default music player ACTION_VIEW se ek gaana bajata hai. Queue hum rakhte hain, isliye "agla gaana" har phone par chalta hai.
+    private var queue: List<Song> = emptyList()
+    private var qi = 0
+    @Volatile private var queueOn = false
+    @Volatile private var queueAt = 0L
+
+    fun queueLive() = queueOn && queue.isNotEmpty() && System.currentTimeMillis() - queueAt < 6 * 3_600_000L
+
+    private fun startQueue(ctx: Context, list: List<Song>): Song? {
+        if (list.isEmpty()) return null
+        queue = list
+        qi = 0
+        if (!playLocal(ctx, list[0])) return null
+        queueOn = true
+        queueAt = System.currentTimeMillis()
+        return list[0]
+    }
+
+    /** [first] se shuru, phir baaki gaane shuffle (taaki "agla gaana" kaam kare). */
+    fun playWithQueue(ctx: Context, first: Song): Song? =
+        startQueue(ctx, listOf(first) + allLocalSongs(ctx, true).filter { it.id != first.id }.shuffled())
+
+    /** "Koi bhi gaana bajao": phone ke gaane shuffle karke default player mein. */
+    fun playShuffle(ctx: Context): Song? =
+        startQueue(ctx, allLocalSongs(ctx, true).ifEmpty { allLocalSongs(ctx) }.shuffled())
+
+    /** dir = +1 agla, -1 pichla. Null agar queue chalu nahi hai (tab media key use hoti hai). */
+    fun queueStep(ctx: Context, dir: Int): Song? {
+        if (!queueLive()) return null
+        repeat(3) {
+            qi = ((qi + dir) % queue.size + queue.size) % queue.size
+            val s = queue[qi]
+            if (playLocal(ctx, s)) { queueAt = System.currentTimeMillis(); return s }
+        }
+        return null
     }
 
     /**
@@ -370,6 +430,7 @@ object Actions {
 
     /** Default music player kholkar bajana shuru karta hai (koi gaana naam na ho to). */
     fun playDefaultMusic(ctx: Context): Boolean {
+        queueOn = false
         val ok = start(ctx, Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MUSIC))
         Assistant.main.postDelayed({ mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PLAY) }, 1500)
         return ok

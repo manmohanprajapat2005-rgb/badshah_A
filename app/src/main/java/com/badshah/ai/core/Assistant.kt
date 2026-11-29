@@ -1,4 +1,3 @@
-
 package com.badshah.ai.core
 
 import android.Manifest
@@ -21,34 +20,16 @@ import com.badshah.ai.ui.OrbState
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 
-data class ChatLine(
-    val fromUser: Boolean,
-    val text: String
-)
+data class ChatLine(val fromUser: Boolean, val text: String)
 
-/**
- * Process-wide assistant hub.
- * Handles voice input, commands, voice output and offline wake word.
- */
+/** Process-wide hub: voice in -> Commands -> voice out, plus the offline wake word. */
 object Assistant {
-
     private var inited = false
-
     lateinit var app: Context
-        private set
-
     lateinit var prefs: Prefs
-        private set
-
     lateinit var store: Store
-        private set
-
     lateinit var voice: VoiceEngine
-        private set
-
     lateinit var speech: SpeechInput
-        private set
-
     val main = Handler(Looper.getMainLooper())
 
     var orb by mutableStateOf(OrbState.IDLE)
@@ -56,709 +37,222 @@ object Assistant {
     var partial by mutableStateOf("")
     var screen by mutableStateOf("home")
     var tick by mutableIntStateOf(0)
-
     val chat = mutableStateListOf<ChatLine>()
+    val orbListeners = CopyOnWriteArrayList<(OrbState) -> Unit>()
+    val levelListeners = CopyOnWriteArrayList<(Float) -> Unit>()
 
-    val orbListeners =
-        CopyOnWriteArrayList<(OrbState) -> Unit>()
+    @Volatile var wakeEnabled = false
+    @Volatile var manualBusy = false
 
-    val levelListeners =
-        CopyOnWriteArrayList<(Float) -> Unit>()
-
-    @Volatile
-    var wakeEnabled = false
-
-    @Volatile
-    var manualBusy = false
-
-    // ---------- INITIALIZATION ----------
-
-    fun init(context: Context) {
-
+    fun init(c: Context) {
         if (inited) return
-
-        app = context.applicationContext
-
+        app = c.applicationContext
         prefs = Prefs(app)
         store = Store.get(app)
-
         voice = VoiceEngine(app, prefs)
         speech = SpeechInput(app, prefs)
-
-        store.list("chat", 12)
-            .reversed()
-            .forEach {
-                chat.add(
-                    ChatLine(
-                        it.title == "user",
-                        it.body
-                    )
-                )
-            }
-
+        store.list("chat", 12).reversed().forEach { chat.add(ChatLine(it.title == "user", it.body)) }
         inited = true
     }
 
-    // ---------- UI STATE ----------
+    fun setOrb(s: OrbState) = main.post { orb = s; orbListeners.forEach { it(s) } }
 
-    fun setOrb(state: OrbState) {
-
-        main.post {
-            orb = state
-
-            orbListeners.forEach { listener ->
-                try {
-                    listener(state)
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
-
-    private fun pushLevel(value: Float) {
-
-        main.post {
-
-            level = value
-
-            levelListeners.forEach { listener ->
-                try {
-                    listener(value)
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
+    private fun pushLevel(l: Float) { level = l; levelListeners.forEach { it(l) } }
 
     private fun flashError() {
-
         setOrb(OrbState.ERROR)
-
-        main.postDelayed({
-
-            if (orb == OrbState.ERROR) {
-                setOrb(OrbState.IDLE)
-            }
-
-        }, 1800)
+        main.postDelayed({ if (orb == OrbState.ERROR) setOrb(OrbState.IDLE) }, 1800)
     }
 
-    // ---------- PERMISSIONS ----------
+    private fun micOk() = app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    private fun micOk(): Boolean {
-
-        return app.checkSelfPermission(
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-    }
-
-    private fun inCall(): Boolean {
-
-        val audioManager =
-            app.getSystemService(AudioManager::class.java)
-
-        return audioManager.mode == AudioManager.MODE_IN_CALL ||
-            audioManager.mode == AudioManager.MODE_RINGTONE ||
-            audioManager.mode == AudioManager.MODE_IN_COMMUNICATION
-    }
-
-    // ---------- MICROPHONE CONTROL ----------
-
-    /**
-     * Releases wake-word and speech recognition microphone.
-     */
+    /** Frees the microphone from both the wake word and the speech recognizer. */
     fun quietMic() {
-
         main.removeCallbacks(wakeRunnable)
-
         WakeWord.pause()
-
-        try {
-            speech.stop()
-        } catch (_: Exception) {
-        }
+        speech.stop()
     }
 
-    // ---------- MANUAL LISTENING ----------
-
-    fun listenCommand(
-        fromWake: Boolean = false,
-        replyWindow: Boolean = false
-    ) {
-
-        if (!micOk()) {
-
-            reply(
-                "Microphone permission chahiye. App kholkar Setup mein allow kijiye.",
-                false
-            )
-
-            return
-        }
-
+    // ---------- manual listening (mic button / orb long-press / after wake word) ----------
+    fun listenCommand(fromWake: Boolean = false, replyWindow: Boolean = false) {
+        if (!micOk()) { reply("Microphone permission chahiye. App kholkar Setup mein allow kijiye.", false); return }
         main.post {
-
-            if (manualBusy) return@post
-
-            try {
-                voice.stop()
-                quietMic()
-
-                manualBusy = true
-                partial = ""
-
-                setOrb(OrbState.LISTENING)
-
-                speech.start(
-
-                    partialCb = { recognized ->
-                        main.post {
-                            if (manualBusy) {
-                                partial = recognized
-                            }
-                        }
-                    },
-
-                    levelCb = { value ->
-                        pushLevel(value)
-                    },
-
-                    finalCb = { text ->
-
-                        main.post {
-
-                            manualBusy = false
-                            partial = ""
-
-                            if (text.isNotBlank()) {
-                                process(text)
-                            } else {
-                                onListenError(
-                                    SpeechRecognizer.ERROR_NO_MATCH,
-                                    fromWake,
-                                    replyWindow
-                                )
-                            }
-                        }
-                    },
-
-                    errCb = { code ->
-
-                        main.post {
-
-                            manualBusy = false
-                            partial = ""
-
-                            onListenError(
-                                code,
-                                fromWake,
-                                replyWindow
-                            )
-                        }
-                    }
-                )
-
-            } catch (e: Exception) {
-
-                manualBusy = false
-
-                partial = ""
-
-                flashError()
-
-                reply(
-                    "Listening start nahi hui: ${e.message}",
-                    false
-                )
-            }
+            voice.stop()
+            quietMic()
+            manualBusy = true
+            partial = ""
+            setOrb(OrbState.LISTENING)
+            speech.start(
+                partialCb = { partial = it },
+                levelCb = { pushLevel(it) },
+                finalCb = { text -> manualBusy = false; partial = ""; process(text) },
+                errCb = { code -> manualBusy = false; partial = ""; onListenError(code, fromWake, replyWindow) }
+            )
         }
     }
 
     fun cancelListening() {
-
-        main.post {
-
-            manualBusy = false
-            partial = ""
-
-            try {
-                speech.stop()
-            } catch (_: Exception) {
-            }
-
-            setOrb(OrbState.IDLE)
-
-            resumeWake()
-        }
+        manualBusy = false
+        partial = ""
+        speech.stop()
+        setOrb(OrbState.IDLE)
+        resumeWake()
     }
 
-    private fun onListenError(
-        code: Int,
-        quiet: Boolean,
-        replyWindow: Boolean = false
-    ) {
-
-        if (replyWindow) {
-
+    private fun onListenError(code: Int, quiet: Boolean, replyWindow: Boolean = false) {
+        if (replyWindow) {               // user chose not to reply: drop the reply state silently
             Commands.setPending(null)
-
             setOrb(OrbState.IDLE)
-
             resumeWake(300)
-
             return
         }
-
-        val silent =
-            code == SpeechRecognizer.ERROR_NO_MATCH ||
-                code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-
-        if (quiet && silent) {
-
-            setOrb(OrbState.IDLE)
-
-            resumeWake(300)
-
-            return
-        }
-
+        val silent = code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+        if (quiet && silent) { setOrb(OrbState.IDLE); resumeWake(300); return }
         when (code) {
-
-            -1 -> reply(
-                "Is phone par speech recognition service nahi mili. Google app install/update kijiye.",
-                true
-            )
-
-            SpeechRecognizer.ERROR_NO_MATCH,
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> reply(
-                "Mujhe kuch sunai nahi diya, dobara boliye.",
-                true
-            )
-
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> reply(
-                "Microphone permission nahi hai.",
-                false
-            )
-
-            else -> {
-
-                flashError()
-
-                reply(
-                    "Mic error ($code). Dobara try kijiye.",
-                    false
-                )
-            }
+            -1 -> reply("Is phone par speech recognition service nahi mili. Google app install/update kijiye.", true)
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> reply("Mujhe kuch sunai nahi diya, dobara boliye.", true)
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> reply("Microphone permission nahi hai.", false)
+            else -> { flashError(); reply("Mic error ($code). Dobara try kijiye.", false) }
         }
     }
 
-    // ---------- COMMAND PROCESSING ----------
-
+    // ---------- command processing ----------
     fun process(raw: String) {
-
         val text = raw.trim()
-
-        if (text.isEmpty()) {
-            resumeWake()
-            return
-        }
-
+        if (text.isEmpty()) { resumeWake(); return }
         main.post {
-
-            chat.add(
-                ChatLine(true, text)
-            )
-
+            chat.add(ChatLine(true, text))
             store.add("chat", "user", text)
-
             setOrb(OrbState.THINKING)
         }
-
         thread(name = "badshah-cmd") {
-
-            val output = try {
-
-                Commands.run(app, text)
-
-            } catch (e: Exception) {
-
-                "Kuch gadbad hui: ${e.message}"
-            }
-
-            val replyWindow =
-                Commands.takeReplyWindow()
-
-            main.post {
-
-                reply(
-                    output,
-                    true,
-                    replyWindow
-                )
-            }
+            val out = try { Commands.run(app, text) } catch (e: Exception) { "Kuch gadbad hui: ${e.message}" }
+            val again = Commands.takeReplyWindow()
+            val priv = Commands.takePrivate()      // padhe hue WhatsApp message DB / Gemini history mein save nahi hote
+            main.post { reply(out, true, again, persist = !priv) }
         }
     }
 
-    // ---------- ASSISTANT REPLY ----------
-
-    fun reply(
-        text: String,
-        speak: Boolean = true,
-        thenReplyWindow: Boolean = false
-    ) {
-
-        main.post {
-
-            if (text.isBlank()) {
-
-                setOrb(OrbState.IDLE)
-
-                resumeWake()
-
-                return@post
-            }
-
-            chat.add(
-                ChatLine(false, text)
-            )
-
-            store.add("chat", "ai", text)
-
-            if (speak && prefs.speakReplies) {
-
-                quietMic()
-
-                setOrb(OrbState.SPEAKING)
-
-                voice.speak(text) {
-
-                    afterSpeech(thenReplyWindow)
-                }
-
-            } else {
-
-                afterSpeech(thenReplyWindow)
-            }
+    fun reply(text: String, speak: Boolean = true, thenReplyWindow: Boolean = false, persist: Boolean = true) {
+        if (text.isBlank()) { setOrb(OrbState.IDLE); resumeWake(); return }
+        chat.add(ChatLine(false, text))
+        if (persist) store.add("chat", "ai", text)
+        if (speak && prefs.speakReplies) {
+            quietMic()
+            setOrb(OrbState.SPEAKING)
+            voice.speak(text) { afterSpeech(thenReplyWindow) }
+        } else {
+            afterSpeech(thenReplyWindow)
         }
     }
 
-    private fun afterSpeech(
-        thenReplyWindow: Boolean
-    ) {
-
-        main.post {
-
-            setOrb(OrbState.IDLE)
-
-            if (thenReplyWindow) {
-
-                main.postDelayed(
-                    { startReplyWindow() },
-                    2000
-                )
-
-            } else {
-
-                resumeWake()
-            }
-        }
+    private fun afterSpeech(thenReplyWindow: Boolean) {
+        setOrb(OrbState.IDLE)
+        if (thenReplyWindow) main.postDelayed({ startReplyWindow() }, 2000) else resumeWake()
     }
 
-    // ---------- EXPLICIT REPLY WINDOW ----------
+    private fun inCall(): Boolean {
+        val am = app.getSystemService(AudioManager::class.java)
+        return am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_RINGTONE ||
+            am.mode == AudioManager.MODE_IN_COMMUNICATION
+    }
 
-    /**
-     * Starts listening only when an explicitly requested reply
-     * window is active.
-     */
+    /** After a message was read out: wait 2 seconds, then open the mic once. Anything you say is the reply; silence = no reply. */
     private fun startReplyWindow() {
-
-        if (
-            manualBusy ||
-            voice.isSpeaking ||
-            !micOk() ||
-            inCall() ||
-            BadshahNotificationListener.lastReply == null
-        ) {
-
-            resumeWake()
-
-            return
+        // pending pehle se hai (haan/nahi, kaun sa contact, message bolo) to wahi jawab sunna hai; warna reply-flow shuru karo
+        val flow = Commands.hasPending()
+        if (manualBusy || voice.isSpeaking || !micOk() || inCall() || (!flow && !BadshahNotificationListener.replyAvailable())) {
+            resumeWake(); return
         }
-
-        Commands.setPending(
-            Commands.Pending.ComposeReply
-        )
-
-        listenCommand(
-            fromWake = true,
-            replyWindow = true
-        )
+        if (!flow) Commands.setPending(Commands.Pending.ComposeReply)
+        listenCommand(fromWake = true, replyWindow = true)
     }
 
-    // ---------- WHATSAPP ANNOUNCEMENTS ----------
-
-    /**
-     * Announces a message without automatically opening microphone.
-     *
-     * Reply must be explicitly requested by the user.
-     */
+    /** Reads a new message aloud, pauses 2 s, then listens for your reply. */
     fun announceThenListen(text: String) {
-
         main.post {
-
-            if (
-                prefs.silentMode ||
-                manualBusy ||
-                inCall()
-            ) {
-                return@post
-            }
-
+            if (prefs.silentMode || manualBusy || inCall()) return@post
             quietMic()
-
             setOrb(OrbState.SPEAKING)
-
             voice.speak(text, queue = true) {
-
-                if (!voice.isSpeaking) {
-
-                    setOrb(OrbState.IDLE)
-
-                    resumeWake()
-                }
+                if (!voice.isSpeaking) afterSpeech(true)
             }
         }
     }
 
-    /**
-     * Incoming-call announcement.
-     */
+    /** Incoming-call announcement: allowed while the phone is ringing (announce() is not). */
     fun announceCall(text: String) {
-
         main.post {
-
-            if (prefs.silentMode) {
-                return@post
-            }
-
+            if (prefs.silentMode) return@post
             quietMic()
-
             setOrb(OrbState.SPEAKING)
-
-            voice.speak(text) {
-
-                setOrb(OrbState.IDLE)
-
-                resumeWake()
-            }
+            voice.speak(text) { setOrb(OrbState.IDLE); resumeWake() }
         }
     }
 
-    /**
-     * General spoken announcements.
-     */
+    /** Spoken announcements (WhatsApp auto-read etc). Never while you are talking or on a call. */
     fun announce(text: String) {
-
         main.post {
-
-            if (
-                prefs.silentMode ||
-                manualBusy ||
-                inCall()
-            ) {
-                return@post
-            }
-
+            if (prefs.silentMode || manualBusy) return@post
+            val am = app.getSystemService(AudioManager::class.java)
+            if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_RINGTONE ||
+                am.mode == AudioManager.MODE_IN_COMMUNICATION) return@post
             quietMic()
-
             setOrb(OrbState.SPEAKING)
-
-            voice.speak(text, queue = true) {
-
-                if (!voice.isSpeaking) {
-
-                    setOrb(OrbState.IDLE)
-
-                    resumeWake()
-                }
-            }
+            voice.speak(text, queue = true) { if (!voice.isSpeaking) { setOrb(OrbState.IDLE); resumeWake() } }
         }
     }
 
-    // ---------- OFFLINE WAKE WORD ----------
-
+    // ---------- offline wake word ("Hey Badshah") ----------
     private val wakeRunnable = Runnable {
-
-        if (!wakeEnabled) {
-            return@Runnable
-        }
-
-        if (
-            manualBusy ||
-            voice.isSpeaking ||
-            orb == OrbState.THINKING ||
-            inCall()
-        ) {
-
-            resumeWake(1000)
-
-            return@Runnable
-        }
-
-        if (!WakeWord.isInstalled(app)) {
-
-            installWake()
-
-            return@Runnable
-        }
-
-        WakeWord.start(app) {
-
-            onWake()
-        }
+        if (!wakeEnabled) return@Runnable
+        if (manualBusy || voice.isSpeaking || orb == OrbState.THINKING) { resumeWake(1000); return@Runnable }
+        if (!WakeWord.isInstalled(app)) { installWake(); return@Runnable }
+        WakeWord.start(app) { onWake() }
     }
 
-    /**
-     * Downloads Vosk model.
-     *
-     * WakeWord.install() itself manages the installing flag.
-     * Do not set installing=true here.
-     */
     private fun installWake() {
-
         if (WakeWord.installing) return
-
+        WakeWord.installing = true
         thread(name = "wake-install") {
-
-            val success = try {
-
-                WakeWord.install(app) { message ->
-
-                    WakeWord.updateStatus(message)
-                }
-
-            } catch (e: Exception) {
-
-                WakeWord.updateStatus(
-                    "Wake installation error: ${e.message}"
-                )
-
-                false
-            }
-
+            val ok = WakeWord.install(app) { WakeWord.setStatus(it) }
+            WakeWord.installing = false
             main.post {
-
-                if (success) {
-
-                    WakeWord.updateStatus(
-                        "Wake model ready"
-                    )
-
-                    if (wakeEnabled) {
-                        resumeWake(100)
-                    }
-
-                } else {
-
+                if (ok) { WakeWord.setStatus("Wake model ready"); resumeWake(100) }
+                else {
                     wakeEnabled = false
-
-                    WakeWord.updateStatus(
-                        "Model download fail hua. Internet check karke Assistant service dobara ON karo."
-                    )
+                    WakeWord.setStatus("Model download fail hua. Internet check karke Assistant service dobara ON karo.")
                 }
             }
         }
     }
-
-    // ---------- WAKE MANAGEMENT ----------
 
     fun resumeWake(delay: Long = 400) {
-
-        main.post {
-
-            main.removeCallbacks(wakeRunnable)
-
-            if (wakeEnabled) {
-
-                main.postDelayed(
-                    wakeRunnable,
-                    delay
-                )
-            }
-        }
+        main.removeCallbacks(wakeRunnable)
+        if (wakeEnabled) main.postDelayed(wakeRunnable, delay)
     }
 
-    fun startWake() {
-
-        main.post {
-
-            wakeEnabled = true
-
-            resumeWake(300)
-        }
-    }
+    fun startWake() { wakeEnabled = true; resumeWake(300) }
 
     fun stopWake() {
-
-        main.post {
-
-            wakeEnabled = false
-
-            main.removeCallbacks(wakeRunnable)
-
-            WakeWord.pause()
-        }
+        wakeEnabled = false
+        main.removeCallbacks(wakeRunnable)
+        WakeWord.pause()
     }
 
     private fun onWake() {
-
-        if (!wakeEnabled || manualBusy || voice.isSpeaking) {
-            return
-        }
-
         AssistantService.showOrb()
-
-        listenCommand(
-            fromWake = true
-        )
+        listenCommand(fromWake = true)
     }
 
-    // ---------- EMERGENCY STOP ----------
-
-    /**
-     * Stops microphone, speech, wake word and assistant service.
-     */
-    fun emergencyStop(context: Context) {
-
-        main.post {
-
-            wakeEnabled = false
-
-            main.removeCallbacks(wakeRunnable)
-
-            WakeWord.pause()
-
-            try {
-                speech.stop()
-            } catch (_: Exception) {
-            }
-
-            try {
-                voice.stop()
-            } catch (_: Exception) {
-            }
-
-            manualBusy = false
-
-            partial = ""
-
-            Commands.setPending(null)
-
-            setOrb(OrbState.IDLE)
-
-            AssistantService.stop(
-                context.applicationContext
-            )
-        }
+    /** Emergency stop: mic, speech, wake word and service all off. */
+    fun emergencyStop(ctx: Context) {
+        stopWake()
+        speech.stop()
+        voice.stop()
+        manualBusy = false
+        Commands.setPending(null)
+        setOrb(OrbState.IDLE)
+        AssistantService.stop(ctx)
     }
 }

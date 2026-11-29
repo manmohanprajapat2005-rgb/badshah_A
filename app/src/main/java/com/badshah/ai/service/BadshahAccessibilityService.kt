@@ -29,12 +29,31 @@ class BadshahAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         if (!pkg.startsWith("com.whatsapp")) return
         val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString()?.startsWith("com.whatsapp") != true) return
+        // sirf tab Send dabao jab message box mein wahi text ho jo aapne bola tha
+        if (!composerHasMessage(root, pkg)) return
         val send = findSend(root, pkg) ?: return
         if (tap(send)) {
             AutoSend.sent()
-            // leave the chat: back to the home screen so the phone is not stuck inside WhatsApp
-            h.postDelayed({ performGlobalAction(GLOBAL_ACTION_HOME) }, 900)
+            // leave the chat, but only if WhatsApp is still in front (agar aap kisi aur app par chale gaye to Home nahi dabega)
+            h.postDelayed({
+                val cur = rootInActiveWindow?.packageName?.toString().orEmpty()
+                if (cur.startsWith("com.whatsapp")) performGlobalAction(GLOBAL_ACTION_HOME)
+            }, 900)
         }
+    }
+
+    private fun composerHasMessage(root: AccessibilityNodeInfo, pkg: String): Boolean {
+        for (n in root.findAccessibilityNodeInfosByViewId("$pkg:id/entry")) if (AutoSend.matches(n.text)) return true
+        val edit = findEditText(root, 0) ?: return false
+        return AutoSend.matches(edit.text)
+    }
+
+    private fun findEditText(n: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
+        if (n == null || depth > 25) return null
+        if (n.className?.toString() == "android.widget.EditText" && n.isVisibleToUser) return n
+        for (i in 0 until n.childCount) findEditText(n.getChild(i), depth + 1)?.let { return it }
+        return null
     }
 
     private fun findSend(root: AccessibilityNodeInfo, pkg: String): AccessibilityNodeInfo? {

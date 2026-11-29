@@ -1,4 +1,3 @@
-
 package com.badshah.ai.core
 
 import android.content.Context
@@ -17,392 +16,127 @@ import kotlin.concurrent.thread
 import org.vosk.android.RecognitionListener as VoskListener
 
 /**
- * Offline "Hey Badshah" detector.
- *
- * Uses Vosk Hindi small model.
- * Model is downloaded once and stored locally.
- * No Gemini API or internet required for wake-word detection
- * after model installation.
+ * Offline "Hey Badshah" detector (Vosk, small Hindi model). One continuous mic stream: no restarts, no beeps.
+ * The model (~40 MB) is downloaded once on first use.
  */
 object WakeWord {
-
     private const val MODEL = "vosk-model-small-hi-0.22"
-
-    private const val MODEL_URL =
-        "https://alphacephei.com/vosk/models/$MODEL.zip"
+    private const val MODEL_URL = "https://alphacephei.com/vosk/models/$MODEL.zip"
 
     var status by mutableStateOf("")
-
-    @Volatile
-    var installing = false
-
-    @Volatile
-    private var starting = false
-
-    @Volatile
-    private var wanted = false
-
+    @Volatile var installing = false
+    @Volatile private var starting = false
+    @Volatile private var wanted = false
     private var model: Model? = null
     private var recognizer: Recognizer? = null
     private var svc: SpeechService? = null
-
-    @Volatile
     private var lastFire = 0L
-
     private val re = Regex("बाद\\s*(शा|सा)")
 
-    /**
-     * Updates Compose UI status safely.
-     * Different name avoids JVM setter collision.
-     */
-    fun updateStatus(message: String) {
-    Assistant.main.post {
-        status = message
-    }
-}
+    fun setStatus(s: String) { Assistant.main.post { status = s } }
 
-    private fun modelDir(ctx: Context): File {
-        return File(ctx.filesDir, "vosk/$MODEL")
-    }
+    private fun modelDir(ctx: Context) = File(ctx.filesDir, "vosk/$MODEL")
+    fun isInstalled(ctx: Context) = File(modelDir(ctx), "am").exists()
 
-    fun isInstalled(ctx: Context): Boolean {
-        return File(modelDir(ctx), "am").exists()
-    }
-
-    /**
-     * Downloads and extracts Vosk model.
-     * MUST be called from a background thread.
-     */
-    fun install(
-        ctx: Context,
-        progress: (String) -> Unit
-    ): Boolean {
-
-        if (installing) return false
-
-        installing = true
-
-        return try {
-
-            val root = File(ctx.filesDir, "vosk")
-
-            if (!root.exists() && !root.mkdirs()) {
-                throw IllegalStateException("Cannot create model directory")
-            }
-
-            val zip = File(ctx.cacheDir, "vosk-hi.zip")
-
-            val connection =
-                URL(MODEL_URL).openConnection() as HttpURLConnection
-
-            connection.connectTimeout = 15000
-            connection.readTimeout = 30000
-            connection.requestMethod = "GET"
-
-            try {
-
-                val response = connection.responseCode
-
-                if (response != HttpURLConnection.HTTP_OK) {
-                    throw IllegalStateException(
-                        "Model download failed: HTTP $response"
-                    )
-                }
-
-                val total = connection.contentLengthLong
-
-                connection.inputStream.use { input ->
-
-                    zip.outputStream().use { output ->
-
-                        val buffer = ByteArray(65536)
-
-                        var downloaded = 0L
-                        var lastStep = -1
-
-                        while (true) {
-
-                            val count = input.read(buffer)
-
-                            if (count == -1) break
-
-                            output.write(buffer, 0, count)
-
-                            downloaded += count
-
-                            if (total > 0) {
-
-                                val step =
-                                    (downloaded * 10 / total).toInt()
-
-                                if (step != lastStep) {
-
-                                    lastStep = step
-
-                                    progress(
-                                        "Wake model download: ${step * 10}%"
-                                    )
-                                }
-                            }
-                        }
+    /** Blocking. Call from a background thread. */
+    fun install(ctx: Context, progress: (String) -> Unit): Boolean = try {
+        val root = File(ctx.filesDir, "vosk")
+        root.mkdirs()
+        val zip = File(ctx.cacheDir, "vosk-hi.zip")
+        val c = URL(MODEL_URL).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000
+        c.readTimeout = 30000
+        val total = c.contentLength
+        c.inputStream.use { ins ->
+            zip.outputStream().use { out ->
+                val buf = ByteArray(65536)
+                var n: Int
+                var done = 0L
+                var lastStep = -1
+                while (true) {
+                    n = ins.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    done += n
+                    if (total > 0) {
+                        val step = (done * 10 / total).toInt()
+                        if (step != lastStep) { lastStep = step; progress("Wake model download: ${step * 10}%") }
                     }
                 }
-
-            } finally {
-                connection.disconnect()
             }
-
-            progress("Wake model unzip ho raha hai...")
-
-            val rootPath =
-                root.canonicalPath + File.separator
-
-            ZipInputStream(zip.inputStream()).use { input ->
-
-                var entry = input.nextEntry
-
-                while (entry != null) {
-
-                    val destination = File(root, entry.name)
-                    val destinationPath = destination.canonicalPath
-
-                    // Prevent ZIP path traversal.
-                    if (!destinationPath.startsWith(rootPath)) {
-                        throw SecurityException("Invalid ZIP entry")
-                    }
-
-                    if (entry.isDirectory) {
-
-                        destination.mkdirs()
-
-                    } else {
-
-                        destination.parentFile?.mkdirs()
-
-                        destination.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-
-                    input.closeEntry()
-                    entry = input.nextEntry
-                }
-            }
-
-            zip.delete()
-
-            val success = isInstalled(ctx)
-
-            if (success) {
-                progress("Wake model successfully installed")
-            } else {
-                progress("Wake model installation incomplete")
-            }
-
-            success
-
-        } catch (e: Exception) {
-
-            zipCleanup(ctx)
-
-            progress("Wake model error: ${e.message}")
-
-            false
-
-        } finally {
-            installing = false
         }
-    }
-
-    private fun zipCleanup(ctx: Context) {
-        try {
-            File(ctx.cacheDir, "vosk-hi.zip").delete()
-        } catch (_: Exception) {
+        progress("Wake model unzip ho raha hai…")
+        val rootPath = root.canonicalPath
+        ZipInputStream(zip.inputStream()).use { zin ->
+            var e = zin.nextEntry
+            while (e != null) {
+                val f = File(root, e.name)
+                if (!f.canonicalPath.startsWith(rootPath)) throw SecurityException("bad zip entry")
+                if (e.isDirectory) f.mkdirs() else {
+                    f.parentFile?.mkdirs()
+                    f.outputStream().use { zin.copyTo(it) }
+                }
+                e = zin.nextEntry
+            }
         }
+        zip.delete()
+        isInstalled(ctx)
+    } catch (e: Exception) {
+        false
     }
 
-    /**
-     * Starts continuous offline wake-word recognition.
-     */
-    fun start(
-        ctx: Context,
-        onHeard: () -> Unit
-    ) {
-
+    fun start(ctx: Context, onHeard: () -> Unit) {
         if (svc != null || starting) return
-
-        if (!isInstalled(ctx)) {
-            updateStatus("Wake model not installed")
-            return
-        }
-
         starting = true
         wanted = true
-
         thread(name = "wake-start") {
-
             try {
-
-                val appContext = ctx.applicationContext
-
-                val m = model ?: Model(
-                    modelDir(appContext).absolutePath
-                ).also {
-                    model = it
-                }
-
-                val rec = recognizer ?: Recognizer(
-                    m,
-                    16000.0f
-                ).also {
-                    recognizer = it
-                }
-
+                val m = model ?: Model(modelDir(ctx).absolutePath).also { model = it }
+                val rec = recognizer ?: Recognizer(m, 16000.0f).also { recognizer = it }
                 rec.reset()
-
-                val service = SpeechService(
-                    rec,
-                    16000.0f
-                )
-
-                service.startListening(
-                    object : VoskListener {
-
-                        override fun onPartialResult(
-                            hypothesis: String?
-                        ) {
-                            heard(
-                                hypothesis,
-                                "partial",
-                                onHeard
-                            )
-                        }
-
-                        override fun onResult(
-                            hypothesis: String?
-                        ) {
-                            heard(
-                                hypothesis,
-                                "text",
-                                onHeard
-                            )
-                        }
-
-                        override fun onFinalResult(
-                            hypothesis: String?
-                        ) {
-                        }
-
-                        override fun onError(
-                            exception: Exception?
-                        ) {
-                            updateStatus(
-                                "Wake error: ${exception?.message}"
-                            )
-                        }
-
-                        override fun onTimeout() {
-                        }
-                    }
-                )
-
+                val s = SpeechService(rec, 16000.0f)
+                s.startListening(object : VoskListener {
+                    override fun onPartialResult(hypothesis: String?) { heard(hypothesis, "partial", onHeard) }
+                    override fun onResult(hypothesis: String?) { heard(hypothesis, "text", onHeard) }
+                    override fun onFinalResult(hypothesis: String?) {}
+                    override fun onError(exception: Exception?) { setStatus("Wake error: ${exception?.message}") }
+                    override fun onTimeout() {}
+                })
                 if (!wanted) {
-
-                    try {
-                        service.stop()
-                    } catch (_: Exception) {
-                    }
-
-                    try {
-                        service.shutdown()
-                    } catch (_: Exception) {
-                    }
-
+                    try { s.stop() } catch (e: Exception) {}
+                    try { s.shutdown() } catch (e: Exception) {}
                 } else {
-
-                    svc = service
-
-                    updateStatus(
-                        "Wake word ON: \"Hey Badshah\" sun raha hoon (offline)"
-                    )
+                    svc = s
+                    setStatus("Wake word ON: \"Hey Badshah\" sun raha hoon (offline)")
                 }
-
             } catch (e: Exception) {
-
-                updateStatus(
-                    "Wake word start nahi hua: ${e.message}"
-                )
-
+                setStatus("Wake word start nahi hua: ${e.message}")
             } finally {
-
                 starting = false
             }
         }
     }
 
-    /**
-     * Checks recognized speech for wake word.
-     */
-    private fun heard(
-        hypothesis: String?,
-        key: String,
-        callback: () -> Unit
-    ) {
-
-        if (hypothesis.isNullOrEmpty()) return
-
-        val recognizedText = try {
-
-            JSONObject(hypothesis).optString(key)
-
-        } catch (_: Exception) {
-
-            ""
-        }
-
-        if (recognizedText.isEmpty()) return
-
-        if (re.containsMatchIn(recognizedText)) {
-
+    private fun heard(h: String?, key: String, cb: () -> Unit) {
+        if (h == null) return
+        val txt = try { JSONObject(h).optString(key) } catch (e: Exception) { "" }
+        if (txt.isNotEmpty() && re.containsMatchIn(txt)) {
             val now = System.currentTimeMillis()
-
             if (now - lastFire > 3000) {
-
                 lastFire = now
-
-                Assistant.main.post {
-                    if (wanted) {
-                        callback()
-                    }
-                }
+                Assistant.main.post { cb() }
             }
         }
     }
 
-    /**
-     * Releases microphone completely.
-     */
+    /** Releases the mic completely. */
     fun pause() {
-
         wanted = false
-
-        val service = svc
-
+        val s = svc
         svc = null
-
-        if (service != null) {
-
-            try {
-                service.stop()
-            } catch (_: Exception) {
-            }
-
-            try {
-                service.shutdown()
-            } catch (_: Exception) {
-            }
+        if (s != null) {
+            try { s.stop() } catch (e: Exception) {}
+            try { s.shutdown() } catch (e: Exception) {}
         }
-
-        updateStatus("Wake word OFF")
     }
 }
